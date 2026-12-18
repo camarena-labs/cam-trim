@@ -4,28 +4,35 @@ Why: in our measurements, over half of the tool text Claude read came from resul
 over 4,000 characters, and long Bash output alone was 30 %. Trimming the noisy middle
 of those saves context and usage, with no proxy and nothing leaving your machine.
 
-Modes (all fail open: on any error the original output reaches Claude untouched):
+Modes:
   trim.py pre          PreToolUse hook for Bash. Rewrites the command so its output
-                       goes to a local file, then prints a trimmed view of it.
-  trim.py out F RC     Prints file F trimmed (called by the rewritten command).
+                       goes to a private local file, then prints a trimmed view of it.
+  trim.py out F        Prints file F trimmed (called by the rewritten command).
   trim.py post         PostToolUse hook for MCP tools. Trims huge text results.
   trim.py report [D]   Savings over the last D days (default 1).
 
-The full output of every trimmed result is kept for 3 days in ~/.claude/trim/out and
-its path is printed, so Claude can open the exact text whenever it needs it.
+If the hook itself fails, the command or result is left exactly as it was. Commands that
+could end the shell early (exit, exec, set -e, trap, source) are never rewritten, because
+their output could not be shown afterwards.
+
+The full output of every trimmed result is kept for 3 days in ~/.claude/trim/out (only
+your user can read it) and its path is printed, so Claude can open the exact text.
 A command containing the marker "# full" is never trimmed.
 """
+import glob
 import json
 import os
-import random
 import re
+import shlex
 import sys
+import tempfile
 import time
 
 HOME = os.path.expanduser("~")
 BASE = os.path.join(HOME, ".claude", "trim")
 OUT_DIR = os.path.join(BASE, "out")
 LOG = os.path.join(BASE, "savings.jsonl")
+LOG_MAX_BYTES = 1_000_000
 KEEP_DAYS = 3
 
 # Bash output is left whole when it is small.
@@ -44,30 +51,37 @@ MCP_TAIL_CHARS = 6_000
 PY = sys.executable.replace("\\", "/")
 SELF = os.path.abspath(__file__).replace("\\", "/")
 
-# Commands whose exact output matters, or that are already bounded by their author.
+# Commands whose exact output matters, that are already bounded by their author,
+# or that could end the shell before the trimmed view is printed.
 SKIP = re.compile(
-    r"#\s*full\b"                      # explicit opt-out
-    r"|\bgit\s+(diff|show|log\s+-p|format-patch|blame)\b"
-    r"|^\s*(cat|sed\s+-n|head|tail|less|more|wc|diff|jq|base64)\b"
+    r"#\s*full\b"                                            # explicit opt-out
+    r"|\bgit\b[^|;&\n]*\b(diff|show|blame|format-patch)\b"   # exact diffs (incl. git -C x diff)
+    r"|--patch\b|\bgit\b[^|;&\n]*\s-p\b"
+    r"|(^|[;&|]\s*)(cat|sed\s+-n|head|tail|less|more|wc|diff|jq|base64)\b"
     r"|\|\s*(head|tail|wc|less|more)\b"
-    r"|\bexit\b|\bexec\b"              # would end the shell before the trim step
-    r"|&\s*$|\s&\s|\bnohup\b|\bdisown\b|\bsetsid\b"  # background jobs keep the pipe open
-    r"|\bclaude\b.*\b-p\b"             # nested agent runs
-    r"|ccd_trim_f",                    # already wrapped
+    r"|\bexit\b|\bexec\b|\breturn\b"                          # would end the shell early
+    r"|\bset\s+-\S*e|\berrexit\b|\btrap\b"
+    r"|(^|[;&|]\s*)(source|\.)\s"
+    r"|&\s*$|\s&\s|\bnohup\b|\bdisown\b|\bsetsid\b"           # background jobs keep the pipe open
+    r"|\btail\s+-\S*f|\bwatch\s|--watch\b|\b(npm|pnpm|yarn)\s+(run\s+)?(dev|start|serve)\b"
+    r"|\bclaude\b.*\s-p\b"                                     # nested agent runs
+    r"|ccd_trim_f",                                            # already wrapped
     re.IGNORECASE | re.MULTILINE,
 )
 
 SIGNAL = re.compile(
-    r"error|fail|exception|traceback|warn|fatal|denied|refused|not found|no such|cannot|"
-    r"can't|unable|invalid|missing|timeout|timed out|panic|abort|conflict|rejected|"
-    r"\bpassed\b|summary|✗|✘|✖|❌",
+    r"error|\berr\b|fail|exception|traceback|warn|fatal|denied|refused|not found|no such|"
+    r"cannot|can't|unable|invalid|missing|timeout|timed out|panic|abort|conflict|rejected|"
+    r"undefined|fault|killed|core dumped|not recognized|assert|exit (code|status)|"
+    r"\bE[A-Z]{3,}\b|unauthorized|forbidden|\bpassed\b|summary|✗|✘|✖|❌",
     re.IGNORECASE,
 )
 
-# MCP tools whose exact text matters (documents to edit, element refs to click, designs).
+# MCP tools whose exact text matters (documents to edit, element refs to click...).
+# Add your own with the CAM_TRIM_MCP_SKIP environment variable (a regular expression).
 MCP_SKIP = re.compile(
-    r"artifacts|figma|figcraft|craft__|Blender|read_page|snapshot|find$|get_design|"
-    r"get_draft|get_message|get_thread|read_file|download|smart_unfold|get_observations",
+    r"read_page|snapshot|read_file|download|get_message|get_thread|get_draft|artifact|figma"
+    + (("|" + os.environ["CAM_TRIM_MCP_SKIP"]) if os.environ.get("CAM_TRIM_MCP_SKIP") else ""),
     re.IGNORECASE,
 )
 
@@ -79,13 +93,15 @@ def _shape(line):
 
 
 def fold_repeats(lines):
-    """Fold runs of 4+ lines that only differ in numbers: keep the first and last, note the count."""
+    """Fold runs of 4+ lines that only differ in numbers: keep the first and last, note
+    the count. Lines that look like errors or warnings are never folded."""
     out = []
     i = 0
     while i < len(lines):
         j = i
         shape = _shape(lines[i])
-        while j + 1 < len(lines) and _shape(lines[j + 1]) == shape:
+        signal = bool(SIGNAL.search(lines[i]))
+        while not signal and j + 1 < len(lines) and _shape(lines[j + 1]) == shape:
             j += 1
         run = j - i + 1
         if run >= 4:
@@ -98,30 +114,35 @@ def fold_repeats(lines):
     return out
 
 
-def cut_long(line):
-    if len(line) <= LONG_LINE:
+def cut_long(line, limit=LONG_LINE):
+    if len(line) <= limit:
         return line
-    keep = LONG_LINE // 2
+    keep = limit // 2
     return f"{line[:keep]} …[{len(line) - 2 * keep:,} chars cut]… {line[-keep:]}"
 
 
 def trim_text(text, path=None):
-    """Return (shown_text, was_trimmed)."""
-    lines = text.splitlines()
+    """Return (shown_text, was_trimmed). Never returns more text than it was given."""
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
     if len(lines) <= MAX_LINES and len(text) <= MAX_CHARS:
         return text, False
+    total_lines = len(lines)
     lines = [cut_long(l) for l in fold_repeats(lines)]
     if len(lines) <= MAX_LINES and sum(len(l) + 1 for l in lines) <= MAX_CHARS:
         body = lines
         note = "repeated lines folded"
+    elif len(lines) <= HEAD_LINES + TAIL_LINES:
+        # Few but very long lines: keep every line, shorten each one.
+        limit = max(200, MAX_CHARS // max(1, len(lines)))
+        body = [cut_long(l, limit) for l in lines]
+        note = "long lines shortened"
     else:
         head = lines[:HEAD_LINES]
         tail = lines[-TAIL_LINES:]
         middle = lines[HEAD_LINES:len(lines) - TAIL_LINES]
-        signal = []
-        for idx, l in enumerate(middle):
-            if SIGNAL.search(l):
-                signal.append(f"  {HEAD_LINES + idx + 1:>6}| {l}")
+        signal = [f"  {HEAD_LINES + idx + 1:>6}| {l}" for idx, l in enumerate(middle) if SIGNAL.search(l)]
         dropped_signal = max(0, len(signal) - MAX_SIGNAL_LINES)
         signal = signal[:MAX_SIGNAL_LINES]
         body = head + [f"… [{len(middle):,} middle lines hidden; key lines kept below, with their line numbers] …"]
@@ -129,16 +150,29 @@ def trim_text(text, path=None):
         if dropped_signal:
             body.append(f"  … {dropped_signal} more key lines in the full file")
         body += ["… [end of middle] …"] + tail
-        note = f"{len(text.splitlines()):,} lines"
+        note = f"{total_lines:,} lines"
     shown = "\n".join(body)
     if path:
         shown += f"\n[cam-trim: {note}, {len(text):,} chars total. Full output: {path}]"
+    if len(shown) >= len(text):
+        return text, False
     return shown, True
+
+
+# ---------------------------------------------------------------- files
+def _private_dir(path):
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
 
 
 def log_saving(tool, before, after):
     try:
-        os.makedirs(BASE, exist_ok=True)
+        _private_dir(BASE)
+        if os.path.exists(LOG) and os.path.getsize(LOG) > LOG_MAX_BYTES:
+            os.replace(LOG, LOG + ".1")
         with open(LOG, "a", encoding="utf-8") as f:
             f.write(json.dumps({"t": int(time.time()), "tool": tool, "before": before, "after": after}) + "\n")
     except OSError:
@@ -154,43 +188,101 @@ def cleanup():
     except OSError:
         pass
     try:
-        os.makedirs(OUT_DIR, exist_ok=True)
+        _private_dir(OUT_DIR)
         open(marker, "w").close()
-        cutoff = time.time() - KEEP_DAYS * 86400
-        for name in os.listdir(OUT_DIR):
-            p = os.path.join(OUT_DIR, name)
-            if os.path.getmtime(p) < cutoff:
-                os.remove(p)
+        names = os.listdir(OUT_DIR)
     except OSError:
-        pass
+        return
+    cutoff = time.time() - KEEP_DAYS * 86400
+    for name in names:
+        p = os.path.join(OUT_DIR, name)
+        try:
+            if os.path.isfile(p) and os.path.getmtime(p) < cutoff:
+                os.remove(p)
+        except OSError:
+            continue
 
 
 def new_out_path(prefix):
-    os.makedirs(OUT_DIR, exist_ok=True)
-    stamp = time.strftime("%Y%m%d-%H%M%S")
-    return os.path.join(OUT_DIR, f"{prefix}-{stamp}-{random.randint(1000, 9999)}.log").replace("\\", "/")
+    """A new, empty file only this user can read (mode 0600, unique name)."""
+    _private_dir(OUT_DIR)
+    fd, path = tempfile.mkstemp(prefix=f"{prefix}-{time.strftime('%Y%m%d-%H%M%S')}-",
+                                suffix=".log", dir=OUT_DIR)
+    os.close(fd)
+    return path.replace("\\", "/")
+
+
+def _in_out_dir(path):
+    try:
+        real = os.path.realpath(path)
+        return os.path.commonpath([real, os.path.realpath(OUT_DIR)]) == os.path.realpath(OUT_DIR)
+    except (OSError, ValueError):
+        return False
+
+
+# ---------------------------------------------------------------- permission rules
+def _rule_patterns(cwd):
+    """Bash patterns from deny and ask rules in user and project settings."""
+    files = [os.path.join(HOME, ".claude", "settings.json"),
+             os.path.join(HOME, ".claude", "settings.local.json")]
+    if cwd:
+        files += [os.path.join(cwd, ".claude", "settings.json"),
+                  os.path.join(cwd, ".claude", "settings.local.json")]
+    patterns = []
+    for f in files:
+        try:
+            with open(f, encoding="utf-8-sig") as fh:
+                perms = (json.load(fh) or {}).get("permissions") or {}
+        except (OSError, ValueError, AttributeError):
+            continue
+        for rule in list(perms.get("deny") or []) + list(perms.get("ask") or []):
+            if not isinstance(rule, str):
+                continue
+            if rule.strip() == "Bash":
+                patterns.append("")
+                continue
+            m = re.match(r"^\s*Bash\((.*)\)\s*$", rule, re.S)
+            if m:
+                p = re.sub(r"(:\*|\*)+$", "", m.group(1)).strip()
+                patterns.append(p.split("*")[0].strip())
+    return patterns
+
+
+def matches_guarded_rule(command, cwd):
+    """True when a deny or ask rule could apply to this command. We then leave the
+    command untouched, so the rule still sees the command exactly as written."""
+    for p in _rule_patterns(cwd):
+        if p == "" or p in command:
+            return True
+    return False
 
 
 # ---------------------------------------------------------------- hooks
 def wrap_command(command, out_path):
     """Bash that runs the command in the same shell (cd and variables still carry over),
-    saves its output, prints the trimmed view and keeps the original exit code."""
+    saves its output to a private file, prints the trimmed view and keeps the exit code.
+    If the command is interrupted (timeout, Ctrl-C), the end of the output is printed."""
+    f = shlex.quote(out_path)
     return (
-        f'ccd_trim_f="{out_path}"\n'
+        f"ccd_trim_f={f}\n"
+        f"trap 'tail -c 4000 \"$ccd_trim_f\"; echo \"[cam-trim: interrupted. Full output: $ccd_trim_f]\"' INT TERM HUP\n"
         f"{{\n{command}\n}} > \"$ccd_trim_f\" 2>&1\n"
         f"ccd_trim_rc=$?\n"
-        f'"{PY}" "{SELF}" out "$ccd_trim_f" "$ccd_trim_rc" || cat "$ccd_trim_f"\n'
+        f"trap - INT TERM HUP\n"
+        f"{shlex.quote(PY)} {shlex.quote(SELF)} out \"$ccd_trim_f\" || cat \"$ccd_trim_f\"\n"
         f"(exit $ccd_trim_rc)"
     )
 
 
-def should_wrap(tool_input):
+def should_wrap(tool_input, cwd=""):
     command = tool_input.get("command") or ""
     if not command.strip() or tool_input.get("run_in_background"):
         return False
     if os.environ.get("CAM_TRIM_OFF"):
         return False
     if SKIP.search(command):
+        return False
+    if matches_guarded_rule(command, cwd):
         return False
     return True
 
@@ -199,20 +291,13 @@ def hook_pre(stdin_text):
     data = json.loads(stdin_text)
     if data.get("tool_name") != "Bash":
         return ""
-    # Auto mode reviews the command before hooks run; a rewritten command then gets
-    # "no verdict" and must be retried, which would stall scheduled runs. Leave it alone.
-    mode = str(data.get("permission_mode", ""))
-    try:  # which modes reach the hook (to confirm the auto-mode skip works for subagents too)
-        os.makedirs(BASE, exist_ok=True)
-        with open(os.path.join(BASE, "modes.log"), "a", encoding="utf-8") as f:
-            f.write(f"{int(time.time())} {mode or '-'} {'agent' if data.get('agent_id') else 'main'}\n")
-    except OSError:
-        pass
-    # Only rewrite when the session says plainly it is not in auto mode; unknown = leave alone.
-    if mode not in ("default", "acceptEdits", "bypassPermissions", "plan"):
+    # Auto mode reviews the command before hooks run; a rewritten command then gets no
+    # verdict and has to be sent again. Only rewrite when the session says plainly it is
+    # not in auto mode; an unknown mode is left alone.
+    if str(data.get("permission_mode", "")) not in ("default", "acceptEdits", "bypassPermissions", "plan"):
         return ""
     tool_input = dict(data.get("tool_input") or {})
-    if not should_wrap(tool_input):
+    if not should_wrap(tool_input, data.get("cwd") or ""):
         return ""
     out_path = new_out_path("bash")
     tool_input["command"] = wrap_command(tool_input["command"], out_path)
@@ -222,22 +307,25 @@ def hook_pre(stdin_text):
     }})
 
 
-def cmd_out(path, rc):
+def cmd_out(path):
+    if not _in_out_dir(path):
+        raise ValueError("not a cam-trim output file")
     with open(path, "rb") as f:
         raw = f.read()
     text = raw.decode("utf-8", errors="replace")
     shown, trimmed = trim_text(text, path)
-    sys.stdout.buffer.write(shown.encode("utf-8", errors="replace"))
-    if shown and not shown.endswith("\n"):
-        sys.stdout.buffer.write(b"\n")
-    sys.stdout.flush()
     if trimmed:
+        sys.stdout.buffer.write(shown.encode("utf-8"))
+        if not shown.endswith("\n"):
+            sys.stdout.buffer.write(b"\n")
         log_saving("Bash", len(text), len(shown))
     else:
+        sys.stdout.buffer.write(raw)  # untouched bytes
         try:
             os.remove(path)
         except OSError:
             pass
+    sys.stdout.flush()
     cleanup()
 
 
@@ -255,6 +343,18 @@ def _trim_mcp_text(text, tool):
     return shown
 
 
+def _trim_blocks(blocks, tool):
+    out, changed = [], False
+    for b in blocks:
+        if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str):
+            t = _trim_mcp_text(b["text"], tool)
+            if t is not b["text"]:
+                changed = True
+                b = dict(b, text=t)
+        out.append(b)
+    return out, changed
+
+
 def hook_post(stdin_text):
     data = json.loads(stdin_text)
     tool = data.get("tool_name") or ""
@@ -267,24 +367,9 @@ def hook_post(stdin_text):
         changed = new is not resp
         resp = new
     elif isinstance(resp, list):
-        blocks = []
-        for b in resp:
-            if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str):
-                t = _trim_mcp_text(b["text"], tool)
-                if t is not b["text"]:
-                    changed = True
-                    b = dict(b, text=t)
-            blocks.append(b)
-        resp = blocks
+        resp, changed = _trim_blocks(resp, tool)
     elif isinstance(resp, dict) and isinstance(resp.get("content"), list):
-        blocks = []
-        for b in resp["content"]:
-            if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str):
-                t = _trim_mcp_text(b["text"], tool)
-                if t is not b["text"]:
-                    changed = True
-                    b = dict(b, text=t)
-            blocks.append(b)
+        blocks, changed = _trim_blocks(resp["content"], tool)
         resp = dict(resp, content=blocks)
     if not changed:
         return ""
@@ -299,23 +384,24 @@ def report(days=1):
     cutoff = time.time() - days * 86400
     n = before = after = 0
     by_tool = {}
-    try:
-        with open(LOG, encoding="utf-8") as f:
-            for line in f:
-                try:
-                    r = json.loads(line)
-                except ValueError:
-                    continue
-                if r.get("t", 0) < cutoff:
-                    continue
-                n += 1
-                before += r["before"]
-                after += r["after"]
-                t = by_tool.setdefault(r["tool"], [0, 0])
-                t[0] += 1
-                t[1] += r["before"] - r["after"]
-    except OSError:
-        pass
+    for log in sorted(glob.glob(LOG + "*")):
+        try:
+            with open(log, encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        r = json.loads(line)
+                    except ValueError:
+                        continue
+                    if r.get("t", 0) < cutoff:
+                        continue
+                    n += 1
+                    before += r["before"]
+                    after += r["after"]
+                    t = by_tool.setdefault(r["tool"], [0, 0])
+                    t[0] += 1
+                    t[1] += r["before"] - r["after"]
+        except OSError:
+            pass
     saved = before - after
     lines = [f"cam-trim, last {days} day(s): {n} results trimmed, {before:,} -> {after:,} chars "
              f"({saved:,} saved, about {saved // 4:,} tokens)"]
@@ -324,19 +410,23 @@ def report(days=1):
     return "\n".join(lines)
 
 
+def _stdin_text():
+    return sys.stdin.buffer.read().decode("utf-8-sig")  # hook input is UTF-8 on every OS
+
+
 def main(argv):
     mode = argv[1] if len(argv) > 1 else ""
     try:
         if mode == "pre":
-            out = hook_pre(sys.stdin.read())
+            out = hook_pre(_stdin_text())
             if out:
-                print(out)
+                sys.stdout.write(out + "\n")
         elif mode == "post":
-            out = hook_post(sys.stdin.read())
+            out = hook_post(_stdin_text())
             if out:
-                print(out)
+                sys.stdout.write(out + "\n")
         elif mode == "out":
-            cmd_out(argv[2], argv[3] if len(argv) > 3 else "0")
+            cmd_out(argv[2])
         elif mode == "report":
             print(report(int(argv[2]) if len(argv) > 2 else 1))
     except Exception:  # fail open: never block or hide a tool result

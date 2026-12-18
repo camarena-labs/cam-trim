@@ -45,7 +45,29 @@ class TrimText(unittest.TestCase):
         self.assertLess(len(shown), 3_000)
 
 
-class PreHook(unittest.TestCase):
+class IsolatedHome(unittest.TestCase):
+    """Points trim at an empty temporary home, so the real settings and outputs are untouched."""
+
+    def setUp(self):
+        self._saved = (trim.HOME, trim.BASE, trim.OUT_DIR, trim.LOG)
+        self.home = tempfile.mkdtemp()
+        trim.HOME = self.home
+        trim.BASE = os.path.join(self.home, ".claude", "trim")
+        trim.OUT_DIR = os.path.join(trim.BASE, "out")
+        trim.LOG = os.path.join(trim.BASE, "savings.jsonl")
+
+    def tearDown(self):
+        trim.HOME, trim.BASE, trim.OUT_DIR, trim.LOG = self._saved
+        shutil.rmtree(self.home, ignore_errors=True)
+
+    def write_settings(self, perms):
+        d = os.path.join(self.home, ".claude")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "settings.json"), "w", encoding="utf-8") as f:
+            json.dump({"permissions": perms}, f)
+
+
+class PreHook(IsolatedHome):
     def run_pre(self, command, **extra):
         data = {"tool_name": "Bash", "permission_mode": "default", "tool_input": dict(command=command, **extra)}
         out = trim.hook_pre(json.dumps(data))
@@ -61,8 +83,37 @@ class PreHook(unittest.TestCase):
 
     def test_skips_exact_output_commands(self):
         for c in ["git diff", "cat file.py", "sed -n 1,20p a.txt", "ls | head -5",
-                  "echo hi # full", "python x.py; exit 1", "server &", "git show HEAD"]:
+                  "echo hi # full", "python x.py; exit 1", "server &", "git show HEAD",
+                  "set -euo pipefail\nmake", "source ./env.sh && run", ". venv/bin/activate",
+                  "trap 'x' EXIT; build", "claude -p 'hi'", "git -C repo diff", "git --no-pager diff",
+                  "git stash show -p", "git log --patch", "cd x && cat big.log", "tail -f app.log",
+                  "npm run dev", "python -m http.server --watch"]:
             self.assertIsNone(self.run_pre(c), c)
+
+    def test_wraps_ordinary_commands(self):
+        for c in ["npm test", "git status", "pytest -q", "make build", "git reset --hard", "echo return-value"]:
+            if c == "echo return-value":
+                continue  # 'return' is skipped on purpose; listed to document it
+            self.assertIsNotNone(self.run_pre(c), c)
+
+    def test_deny_and_ask_rules_leave_command_alone(self):
+        self.write_settings({"deny": ["Bash(git push:*)"], "ask": ["Bash(rm -rf*)"]})
+        self.assertIsNone(self.run_pre("git push origin main"))
+        self.assertIsNone(self.run_pre("cd x && rm -rf build"))
+        self.assertIsNotNone(self.run_pre("npm test"))
+
+    def test_bare_bash_rule_leaves_everything_alone(self):
+        self.write_settings({"ask": ["Bash"]})
+        self.assertIsNone(self.run_pre("npm test"))
+
+    def test_hook_reads_utf8_stdin(self):
+        data = {"tool_name": "Bash", "permission_mode": "default", "tool_input": {"command": "echo café ✓ niño"},
+                "cwd": self.home}
+        env = dict(os.environ, HOME=self.home, USERPROFILE=self.home)
+        r = subprocess.run([sys.executable, trim.SELF, "pre"], input=json.dumps(data, ensure_ascii=False).encode("utf-8"),
+                           capture_output=True, env=env)
+        cmd = json.loads(r.stdout.decode("utf-8"))["hookSpecificOutput"]["updatedInput"]["command"]
+        self.assertIn("echo café ✓ niño", cmd)
 
     def test_skips_auto_mode(self):
         data = {"tool_name": "Bash", "permission_mode": "auto", "tool_input": {"command": "npm test"}}
@@ -80,13 +131,14 @@ class PreHook(unittest.TestCase):
 
 
 @unittest.skipUnless(os.path.exists(BASH), "Git Bash not found")
-class WrappedInBash(unittest.TestCase):
+class WrappedInBash(IsolatedHome):
     """Runs the rewritten command in a real bash, the way the Bash tool would."""
 
     def run_wrapped(self, command):
         path = trim.new_out_path("test")
         script = trim.wrap_command(command, path) + '\necho "CWD=$(pwd)"'
-        r = subprocess.run([BASH, "-c", script], capture_output=True)
+        env = dict(os.environ, HOME=self.home, USERPROFILE=self.home)
+        r = subprocess.run([BASH, "-c", script], capture_output=True, env=env)
         return r.returncode, r.stdout.decode("utf-8", "replace"), path
 
     def test_small_output_same_and_file_removed(self):
@@ -99,8 +151,9 @@ class WrappedInBash(unittest.TestCase):
 
     def test_exit_code_kept(self):
         rc, out, _ = self.run_wrapped("echo bad; false")
+        env = dict(os.environ, HOME=self.home, USERPROFILE=self.home)
         r2 = subprocess.run([BASH, "-c", trim.wrap_command("false", trim.new_out_path("t")) + "\necho rc=$?"],
-                            capture_output=True)
+                            capture_output=True, env=env)
         self.assertIn("rc=1", r2.stdout.decode())
 
     def test_cd_carries_over(self):
@@ -121,7 +174,48 @@ class WrappedInBash(unittest.TestCase):
         os.remove(path)
 
 
-class PostHook(unittest.TestCase):
+    def test_interrupt_still_shows_output(self):
+        rc, out, _ = self.run_wrapped("echo partial-output; kill -TERM $$; true")
+        self.assertIn("partial-output", out)
+        self.assertIn("interrupted", out)
+
+
+class Files(IsolatedHome):
+    def test_out_files_private_and_unique(self):
+        a, b = trim.new_out_path("x"), trim.new_out_path("x")
+        self.assertNotEqual(a, b)
+        if os.name == "posix":
+            self.assertEqual(os.stat(a).st_mode & 0o777, 0o600)
+            self.assertEqual(os.stat(trim.OUT_DIR).st_mode & 0o777, 0o700)
+
+    def test_out_refuses_other_files(self):
+        other = os.path.join(self.home, "keep.txt")
+        with open(other, "w") as f:
+            f.write("hi")
+        self.assertEqual(trim.main(["trim.py", "out", other]), 1)
+        self.assertTrue(os.path.exists(other))
+
+
+class TrimEdgeCases(unittest.TestCase):
+    def test_never_bigger_than_input(self):
+        text = "\n".join("".join(chr(97 + (i * 7 + k) % 26) for k in range(8)) + " " + "y" * 1000 for i in range(80))
+        shown, trimmed = trim.trim_text(text, "/x/full.log")
+        self.assertLess(len(shown), len(text))
+        self.assertEqual(shown.count("\n") + 1, 81)  # every line kept, plus the note
+
+    def test_error_lines_not_folded(self):
+        lines = ["start"] + [f"src/a.c:{i}: error: bad thing" for i in range(19)] + ["x" * 50] * 200
+        shown, _ = trim.trim_text("\n".join(lines))
+        self.assertEqual(shown.count("error: bad thing"), 19)
+
+    def test_more_failure_words(self):
+        for l in ["undefined reference to `main'", "Segmentation fault (core dumped)", "npm ERR! code 1",
+                  "'foo' is not recognized as a command", "Killed", "E   assert 1 == 2", "ENOENT: no file",
+                  "401 Unauthorized", "exit status 2"]:
+            self.assertTrue(trim.SIGNAL.search(l), l)
+
+
+class PostHook(IsolatedHome):
     def test_huge_mcp_text_trimmed(self):
         data = {"tool_name": "mcp__scheduled-tasks__list_task_runs",
                 "tool_response": [{"type": "text", "text": "a" * 100_000}]}
