@@ -126,6 +126,12 @@ class PreHook(IsolatedHome):
     def test_skips_background(self):
         self.assertIsNone(self.run_pre("npm run build", run_in_background=True))
 
+    def test_unclosed_heredoc_left_alone(self):
+        self.assertIsNone(self.run_pre("python - <<EOF\nprint(1)"))
+        self.assertIsNone(self.run_pre("python - <<-'END'\nprint(1)\n  END"))
+        self.assertIsNotNone(self.run_pre("python - <<EOF\nprint(1)\nEOF"))
+        self.assertIsNotNone(self.run_pre("python - <<-END\nprint(1)\n\tEND"))
+
     def test_other_tools_ignored(self):
         self.assertEqual(trim.hook_pre(json.dumps({"tool_name": "Read", "tool_input": {}})), "")
 

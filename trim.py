@@ -226,8 +226,11 @@ def _in_out_dir(path):
 
 # ---------------------------------------------------------------- permission rules
 def _rule_patterns(cwd):
-    """Bash patterns from deny and ask rules in user and project settings."""
-    files = [os.path.join(HOME, ".claude", "settings.json"),
+    """Bash patterns from deny and ask rules in managed, user and project settings."""
+    files = [r"C:\Program Files\ClaudeCode\managed-settings.json",
+             "/Library/Application Support/ClaudeCode/managed-settings.json",
+             "/etc/claude-code/managed-settings.json",
+             os.path.join(HOME, ".claude", "settings.json"),
              os.path.join(HOME, ".claude", "settings.local.json")]
     if cwd:
         files += [os.path.join(cwd, ".claude", "settings.json"),
@@ -278,13 +281,28 @@ def wrap_command(command, out_path):
     )
 
 
+HEREDOC = re.compile(r"<<(-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
+
+
+def heredocs_closed(command):
+    """False when a heredoc has no closing line. Bash only warns about that, but inside
+    our wrapper the missing line would swallow the closing brace and break the command."""
+    lines = command.split("\n")
+    for m in HEREDOC.finditer(command):
+        dash, word = m.group(1), m.group(3)
+        start = command.count("\n", 0, m.end()) + 1
+        if not any((l.lstrip("\t") if dash else l) == word for l in lines[start:]):
+            return False
+    return True
+
+
 def should_wrap(tool_input, cwd=""):
     command = tool_input.get("command") or ""
     if not command.strip() or tool_input.get("run_in_background"):
         return False
     if os.environ.get("CAM_TRIM_OFF"):
         return False
-    if SKIP.search(command):
+    if SKIP.search(command) or not heredocs_closed(command):
         return False
     if matches_guarded_rule(command, cwd):
         return False
