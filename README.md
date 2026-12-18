@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/camtrim-logo-white.svg">
+    <img src="assets/camtrim-logo.svg" alt="CamTrim" width="320">
+  </picture>
+</p>
+
 # cam-trim
 
 [![tests](https://github.com/camarena-labs/cam-trim/actions/workflows/tests.yml/badge.svg)](https://github.com/camarena-labs/cam-trim/actions/workflows/tests.yml)
