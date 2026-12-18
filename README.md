@@ -1,5 +1,7 @@
 # cam-trim
 
+[![tests](https://github.com/camarena-labs/cam-trim/actions/workflows/tests.yml/badge.svg)](https://github.com/camarena-labs/cam-trim/actions/workflows/tests.yml)
+
 A small, local trimmer for Claude Code tool output. Long terminal output and huge
 MCP results get cut down to the parts that matter (the start, the end, and every
 error or warning line in between) before Claude reads them. The full text is saved
