@@ -215,6 +215,47 @@ class TrimEdgeCases(unittest.TestCase):
             self.assertTrue(trim.SIGNAL.search(l), l)
 
 
+class PipeAndRun(IsolatedHome):
+    """The modes any agent or terminal can use, through the real command line."""
+
+    def call(self, args, stdin=b""):
+        env = dict(os.environ, HOME=self.home, USERPROFILE=self.home)
+        return subprocess.run([sys.executable, trim.SELF] + args, input=stdin, capture_output=True, env=env)
+
+    def test_pipe_small_is_unchanged(self):
+        r = self.call(["pipe"], "héllo\nworld\n".encode("utf-8"))
+        self.assertEqual(r.stdout, "héllo\nworld\n".encode("utf-8"))
+
+    def test_pipe_big_is_trimmed_with_full_copy(self):
+        lines = "\n".join(f"item {chr(97 + i % 26)}{chr(97 + i // 26 % 26)} value" for i in range(3000)) + "\nFATAL at end\n"
+        r = self.call(["pipe"], lines.encode())
+        out = r.stdout.decode("utf-8")
+        self.assertIn("FATAL at end", out)
+        self.assertIn("[cam-trim:", out)
+        self.assertLess(len(out), len(lines) / 3)
+        path = out.rsplit("Full output: ", 1)[1].split("]")[0]
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(f.read(), lines)
+
+    def test_run_keeps_exit_code_and_trims(self):
+        code = "import sys\nfor i in range(3000): print('line', i, 'abc' * (i % 7))\nprint('Traceback: boom')\nsys.exit(4)"
+        r = self.call(["run", "--", sys.executable, "-c", code])
+        self.assertEqual(r.returncode, 4)
+        self.assertIn(b"Traceback: boom", r.stdout)
+        self.assertIn(b"[cam-trim:", r.stdout)
+
+    @unittest.skipUnless(os.name != "nt" or trim._windows_bash(), "no bash")
+    def test_run_string_uses_shell(self):
+        r = self.call(["run", "--", "echo one; echo two; exit 3"])
+        self.assertEqual(r.returncode, 3)
+        self.assertEqual(r.stdout.split(), [b"one", b"two"])
+
+    def test_unknown_mode_shows_usage(self):
+        r = self.call(["bogus"])
+        self.assertEqual(r.returncode, 2)
+        self.assertIn(b"usage", r.stderr)
+
+
 class PostHook(IsolatedHome):
     def test_huge_mcp_text_trimmed(self):
         data = {"tool_name": "mcp__scheduled-tasks__list_task_runs",

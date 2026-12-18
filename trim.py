@@ -1,10 +1,14 @@
-"""cam-trim: a local tool-output trimmer for Claude Code.
+"""cam-trim: trim long command output before an AI agent reads it.
 
 Why: in our measurements, over half of the tool text Claude read came from results
 over 4,000 characters, and long Bash output alone was 30 %. Trimming the noisy middle
 of those saves context and usage, with no proxy and nothing leaving your machine.
 
-Modes:
+Use anywhere (any AI agent, CI logs, a terminal):
+  some-command | cam-trim          Trims what it reads; the full text is saved to a file.
+  cam-trim run -- some-command     Runs the command, trims its output, keeps its exit code.
+
+Claude Code hooks (automatic):
   trim.py pre          PreToolUse hook for Bash. Rewrites the command so its output
                        goes to a private local file, then prints a trimmed view of it.
   trim.py out F        Prints file F trimmed (called by the rewritten command).
@@ -132,7 +136,7 @@ def trim_text(text, path=None):
     lines = [cut_long(l) for l in fold_repeats(lines)]
     if len(lines) <= MAX_LINES and sum(len(l) + 1 for l in lines) <= MAX_CHARS:
         body = lines
-        note = "repeated lines folded"
+        note = "repeated or very long lines shortened"
     elif len(lines) <= HEAD_LINES + TAIL_LINES:
         # Few but very long lines: keep every line, shorten each one.
         limit = max(200, MAX_CHARS // max(1, len(lines)))
@@ -380,6 +384,60 @@ def hook_post(stdin_text):
     }})
 
 
+def trim_stream(raw, source):
+    """Trim bytes read from a pipe or a command. Returns the bytes to print."""
+    text = raw.decode("utf-8", errors="replace")
+    shown, trimmed = trim_text(text)
+    if not trimmed:
+        return raw
+    path = new_out_path(source)
+    with open(path, "wb") as f:
+        f.write(raw)
+    shown, _ = trim_text(text, path)
+    log_saving(source, len(text), len(shown))
+    cleanup()
+    return (shown + "\n").encode("utf-8")
+
+
+def cmd_pipe():
+    sys.stdout.buffer.write(trim_stream(sys.stdin.buffer.read(), "pipe"))
+    sys.stdout.flush()
+    return 0
+
+
+def _windows_bash():
+    """Git Bash on Windows, if installed (never the WSL launcher in System32)."""
+    import shutil
+    for c in (shutil.which("bash"), r"C:\Program Files\Git\bin\bash.exe"):
+        if c and os.path.exists(c) and "system32" not in c.lower():
+            return c
+    return None
+
+
+def cmd_run(args):
+    """Run a command (in the shell when given one string), trim its combined output and
+    return its exit code."""
+    import subprocess
+    if args and args[0] == "--":
+        args = args[1:]
+    if not args:
+        sys.stderr.write("usage: cam-trim run -- <command>\n")
+        return 2
+    if len(args) == 1:  # one string: run it in a shell, like a terminal would
+        bash = _windows_bash() if os.name == "nt" else None
+        cmd, shell = ([bash, "-c", args[0]], False) if bash else (args[0], True)
+    else:
+        cmd, shell = args, False
+    try:
+        r = subprocess.run(cmd, shell=shell, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    except OSError as e:
+        sys.stderr.write(f"cam-trim: {e}\n")
+        return 127
+    sys.stdout.buffer.write(trim_stream(r.stdout, "run"))
+    sys.stdout.flush()
+    return r.returncode
+
+
 def report(days=1):
     cutoff = time.time() - days * 86400
     n = before = after = 0
@@ -429,11 +487,34 @@ def main(argv):
             cmd_out(argv[2])
         elif mode == "report":
             print(report(int(argv[2]) if len(argv) > 2 else 1))
+        elif mode == "run":
+            return cmd_run(argv[2:])
+        elif mode in ("pipe", ""):
+            return cmd_pipe()
+        else:
+            sys.stderr.write(USAGE)
+            return 2
     except Exception:  # fail open: never block or hide a tool result
         if mode == "out":
             return 1  # the wrapper then falls back to `cat`
     return 0
 
 
+USAGE = """usage:
+  some-command | cam-trim            trim piped output (full copy saved)
+  cam-trim run -- some-command       run, trim, keep the exit code
+  cam-trim report [DAYS]             how much was saved
+  cam-trim pre | post                Claude Code hooks (see README)
+"""
+
+
+def cli():
+    """Entry point for the installed `cam-trim` command."""
+    if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help"):
+        sys.stdout.write(USAGE)
+        return 0
+    return main(sys.argv)
+
+
 if __name__ == "__main__":
-    sys.exit(main(sys.argv))
+    sys.exit(cli())

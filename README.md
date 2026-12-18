@@ -2,50 +2,61 @@
 
 [![tests](https://github.com/camarena-labs/cam-trim/actions/workflows/tests.yml/badge.svg)](https://github.com/camarena-labs/cam-trim/actions/workflows/tests.yml)
 
-A small, local trimmer for Claude Code tool output. Long terminal output and huge
-MCP results get cut down to the parts that matter (the start, the end, and every
-error or warning line in between) before Claude reads them. The full text is saved
-to a file on your machine, and its path is shown, so nothing is lost.
+Trim long command output before your AI coding agent reads it.
+
+Build logs, test runs and installs print thousands of lines, and an agent pays for
+every one of them in context and tokens. cam-trim keeps what matters (the start, the
+end, and every error or warning line in between, with its line number) and saves the
+full text to a local file whose path it prints, so nothing is lost.
+
+It works with any agent that runs shell commands (Claude Code, Codex, Gemini CLI,
+Cursor, Aider, your own scripts) and in plain terminals and CI logs. For Claude Code
+there is also an automatic hook.
 
 - One Python file, standard library only. No proxy, no network, no account.
-- If the hook itself fails, the command or result is left exactly as it was.
-- Never approves anything: it only reshapes output.
-- Respects your permission rules: any command that a `deny` or `ask` Bash rule in your
-  settings could match is left untouched, so the rule sees exactly what you wrote.
-- Full outputs are private files (only your user can read them).
+- Small output passes through byte for byte.
+- Full copies are private files (only your user can read them), deleted after 3 days.
 
 One example from our own machine: the first few minutes trimmed 420,545 characters
 down to 72,632 (about 87,000 tokens). That's one anecdote; your numbers will depend
 on what you run.
 
-## What it does
-
-| Output | Left alone when | Otherwise |
-|---|---|---|
-| Bash | under 150 lines and 12,000 characters | first 40 lines, last 60 lines, up to 80 error/warning lines from the middle with their line numbers; runs of near-identical lines folded |
-| MCP tools | under 40,000 characters | first 16,000 and last 6,000 characters |
-
-Never trimmed:
-- commands containing `# full`
-- exact diffs: `git diff`, `git show`, `git blame`, `-p`/`--patch`
-- `cat`, `sed -n`, `head`, `tail`, `wc`, `diff`, `jq`, `base64` (anywhere in a chain), and pipes into `head`/`tail`/`wc`
-- commands that could end the shell early: `exit`, `exec`, `return`, `set -e`, `trap`, `source`
-- background jobs, `tail -f`, watchers and dev servers (`npm run dev`, `--watch`)
-- nested `claude -p` runs
-- anything a `deny` or `ask` Bash rule could match
-
-If a trimmed command is interrupted (timeout, Ctrl-C), the end of its output and the
-path to the full file are printed.
-
-Full outputs live in `~/.claude/trim/out/` for 3 days, then are deleted.
-
 ## Install
 
-Requires Python 3.10+ and Claude Code with hooks.
+Requires Python 3.10+.
 
-1. Put `trim.py` somewhere permanent, for example `~/.claude/cam-trim/trim.py`.
-2. Add the hooks to `~/.claude/settings.json` (merge with any hooks you already have),
-   using the full path to your Python and to `trim.py`:
+```
+pipx install git+https://github.com/camarena-labs/cam-trim
+```
+
+(or `pip install git+https://github.com/camarena-labs/cam-trim`, or just copy `trim.py`
+and run it with `python3 trim.py`).
+
+## Use it anywhere
+
+```
+some-command | cam-trim               # trim what it reads
+cam-trim run -- npm test              # run, trim, keep the exit code
+cam-trim run -- "make && make test"   # one string runs in a shell
+cam-trim report 7                     # how much it saved this week
+```
+
+With a pipe, the exit code is the last command's; use `cam-trim run` (or
+`set -o pipefail`) when the agent needs the command's own exit code.
+
+### Any AI coding agent
+
+Add one line to your agent's instructions file (`AGENTS.md`, `GEMINI.md`,
+`.cursorrules`, `CLAUDE.md`...):
+
+> For commands that can print a lot (builds, tests, installs, logs), run them as
+> `cam-trim run -- <command>`. If you need the full output, open the file path it prints.
+
+### Claude Code: automatic hook
+
+Claude Code can rewrite commands through hooks, so there it happens without asking
+the agent. Add to `~/.claude/settings.json` (merge with any hooks you already have),
+using the full path to your Python and to `trim.py`:
 
 ```json
 {
@@ -62,19 +73,38 @@ Requires Python 3.10+ and Claude Code with hooks.
 }
 ```
 
-   On Windows use `python` and the full path to `python.exe`.
-3. Start a new Claude Code session. Check savings with `python3 trim.py report 7`.
+On Windows use the full path to `python.exe`. Start a new session afterwards.
 
-Turn it off for a session with the environment variable `CAM_TRIM_OFF=1`.
-To keep more MCP tools whole, set `CAM_TRIM_MCP_SKIP` to a regular expression of tool names.
+The hook never approves anything; it only reshapes output. If it fails, the command
+or result is left exactly as it was. Any command that a `deny` or `ask` Bash rule in
+your settings could match is left untouched, so the rule sees exactly what you wrote.
+Huge MCP results (over 40,000 characters) are cut to their first 16,000 and last
+6,000 characters.
 
-## Known limit: auto mode
+Known limit: Claude Code's auto mode reviews a command before hooks run, so in auto
+mode (or an unknown mode) the Bash hook stays off. `cam-trim run` and MCP trimming
+still work there.
 
-Claude Code's auto mode reviews a command before hooks run. When a hook rewrites
-the command, auto mode cannot give a verdict on the new one. So the Bash part only
-runs in sessions that report `default`, `acceptEdits`, `bypassPermissions` or `plan`
-mode; in auto mode (or an unknown mode) Bash output is left alone. MCP trimming
-works in every mode.
+## What gets trimmed
+
+Output under 150 lines and 12,000 characters is left whole. Longer output becomes:
+the first 40 lines, the last 60, up to 80 error or warning lines from the middle with
+their line numbers, and runs of near-identical lines (progress bars) folded. Error
+lines are never folded. The result is never longer than the original.
+
+The automatic hook never touches:
+- commands containing `# full`
+- exact diffs: `git diff`, `git show`, `git blame`, `-p`/`--patch`
+- `cat`, `sed -n`, `head`, `tail`, `wc`, `diff`, `jq`, `base64` (anywhere in a chain), and pipes into `head`/`tail`/`wc`
+- commands that could end the shell early: `exit`, `exec`, `return`, `set -e`, `trap`, `source`
+- background jobs, `tail -f`, watchers and dev servers (`npm run dev`, `--watch`)
+- nested `claude -p` runs
+
+If a trimmed command is interrupted (timeout, Ctrl-C), the end of its output and the
+path to the full file are printed.
+
+Settings: `CAM_TRIM_OFF=1` turns it off. `CAM_TRIM_MCP_SKIP` (a regular expression of
+tool names) keeps more MCP tools whole. Full copies live in `~/.claude/trim/out/`.
 
 ## Tests
 
@@ -82,7 +112,7 @@ works in every mode.
 python3 -m unittest test_trim
 ```
 
-The shell tests need Git Bash on Windows or bash elsewhere.
+The shell tests need bash (Git Bash on Windows).
 
 ## Licence
 
