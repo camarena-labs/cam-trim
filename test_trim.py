@@ -275,5 +275,66 @@ class PostHook(IsolatedHome):
         self.assertEqual(trim.hook_post(json.dumps(data)), "")
 
 
+def _long_log():
+    return "\n".join(f"step {i} ok {'x' * (i % 9)}" for i in range(3000)) + "\nERROR: disk full\n<exited with exit code 1>"
+
+
+class CopilotHook(IsolatedHome):
+    def test_long_shell_result_trimmed(self):
+        text = _long_log()
+        data = {"sessionId": "s", "cwd": ".", "toolName": "bash", "toolArgs": {"command": "make"},
+                "toolResult": {"resultType": "success", "textResultForLlm": text}}
+        res = json.loads(trim.hook_copilot_post(json.dumps(data)))
+        out = res["modifiedResult"]
+        self.assertEqual(out["resultType"], "success")
+        shown = out["textResultForLlm"]
+        self.assertLess(len(shown), len(text))
+        self.assertIn("ERROR: disk full", shown)
+        self.assertIn("exit code 1", shown)
+        path = shown.split("Full output: ")[1].split("]")[0]
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(f.read(), text)
+
+    def test_snake_case_payload_and_powershell(self):
+        data = {"hook_event_name": "PostToolUse", "tool_name": "powershell",
+                "tool_result": {"result_type": "success", "text_result_for_llm": _long_log()}}
+        self.assertIn("modifiedResult", json.loads(trim.hook_copilot_post(json.dumps(data))))
+
+    def test_short_result_and_other_tools_left_alone(self):
+        short = {"toolName": "bash", "toolResult": {"resultType": "success", "textResultForLlm": "ok"}}
+        self.assertEqual(trim.hook_copilot_post(json.dumps(short)), "")
+        view = {"toolName": "view", "toolResult": {"resultType": "success", "textResultForLlm": _long_log()}}
+        self.assertEqual(trim.hook_copilot_post(json.dumps(view)), "")
+
+    def test_cli_mode_and_bad_input_fail_open(self):
+        data = {"toolName": "bash", "toolResult": {"resultType": "success", "textResultForLlm": _long_log()}}
+        env = dict(os.environ, HOME=self.home, USERPROFILE=self.home)
+        r = subprocess.run([sys.executable, trim.SELF, "copilot-post"], input=json.dumps(data).encode(),
+                           capture_output=True, env=env)
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("modifiedResult", json.loads(r.stdout))
+        bad = subprocess.run([sys.executable, trim.SELF, "copilot-post"], input=b"not json",
+                             capture_output=True, env=env)
+        self.assertEqual((bad.returncode, bad.stdout), (0, b""))
+
+
+class CursorHook(IsolatedHome):
+    def test_huge_mcp_result_trimmed(self):
+        payload = {"content": [{"type": "text", "text": "a" * 100_000}], "isError": False}
+        data = {"tool_name": "MCP:list_runs", "tool_input": {}, "tool_output": json.dumps(payload)}
+        res = json.loads(trim.hook_cursor_post(json.dumps(data)))
+        out = res["updated_mcp_tool_output"]
+        self.assertFalse(out["isError"])
+        self.assertLess(len(out["content"][0]["text"]), 25_000)
+        self.assertIn("cam-trim", out["content"][0]["text"])
+
+    def test_shell_small_and_exact_tools_left_alone(self):
+        big = json.dumps({"content": [{"type": "text", "text": "a" * 100_000}]})
+        for name, out in (("Shell", big), ("MCP:list_runs", "short"), ("MCP:read_file", big)):
+            data = {"tool_name": name, "tool_output": out}
+            self.assertEqual(trim.hook_cursor_post(json.dumps(data)), "", name)
+
+
+
 if __name__ == "__main__":
     unittest.main()

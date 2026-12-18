@@ -384,6 +384,70 @@ def hook_post(stdin_text):
     }})
 
 
+# --- Other agents -----------------------------------------------------------
+# These run AFTER the tool, so they never change what runs or what gets approved.
+
+COPILOT_SHELL = re.compile(
+    r"^(?:bash|powershell|shell"
+    + (("|" + os.environ["CAM_TRIM_COPILOT_TOOLS"]) if os.environ.get("CAM_TRIM_COPILOT_TOOLS") else "")
+    + r")$",
+    re.IGNORECASE,
+)
+
+
+def hook_copilot_post(stdin_text):
+    """GitHub Copilot CLI postToolUse: trim long shell results via modifiedResult."""
+    if os.environ.get("CAM_TRIM_OFF"):
+        return ""
+    data = json.loads(stdin_text)
+    tool = data.get("toolName") or data.get("tool_name") or ""
+    result = data.get("toolResult") or data.get("tool_result") or {}
+    if not COPILOT_SHELL.search(tool) or not isinstance(result, dict):
+        return ""
+    kind = result.get("resultType", result.get("result_type"))
+    text = result.get("textResultForLlm", result.get("text_result_for_llm"))
+    if kind != "success" or not isinstance(text, str):
+        return ""
+    shown, trimmed = trim_text(text)
+    if not trimmed:
+        return ""
+    path = new_out_path("copilot")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+    shown, _ = trim_text(text, path)
+    log_saving("copilot:" + tool, len(text), len(shown))
+    cleanup()
+    return json.dumps({"modifiedResult": {"resultType": "success", "textResultForLlm": shown}})
+
+
+def hook_cursor_post(stdin_text):
+    """Cursor postToolUse: trim huge MCP results via updated_mcp_tool_output."""
+    if os.environ.get("CAM_TRIM_OFF"):
+        return ""
+    data = json.loads(stdin_text)
+    tool = data.get("tool_name") or ""
+    if not tool.startswith("MCP:") or MCP_SKIP.search(tool[4:]):
+        return ""
+    raw = data.get("tool_output")
+    if not isinstance(raw, str) or len(raw) <= MCP_MAX_CHARS:
+        return ""
+    try:
+        out = json.loads(raw)
+    except ValueError:
+        out = raw
+    if isinstance(out, dict) and isinstance(out.get("content"), list):
+        blocks, changed = _trim_blocks(out["content"], tool)
+        if not changed:
+            return ""
+        out = dict(out, content=blocks)
+    elif isinstance(out, str):
+        out = {"content": [{"type": "text", "text": _trim_mcp_text(out, tool)}]}
+    else:
+        return ""  # unknown shape: leave it whole
+    cleanup()
+    return json.dumps({"updated_mcp_tool_output": out})
+
+
 def trim_stream(raw, source):
     """Trim bytes read from a pipe or a command. Returns the bytes to print."""
     text = raw.decode("utf-8", errors="replace")
@@ -483,6 +547,11 @@ def main(argv):
             out = hook_post(_stdin_text())
             if out:
                 sys.stdout.write(out + "\n")
+        elif mode in ("copilot-post", "cursor-post"):
+            hook = hook_copilot_post if mode == "copilot-post" else hook_cursor_post
+            out = hook(_stdin_text())
+            if out:
+                sys.stdout.write(out + "\n")
         elif mode == "out":
             cmd_out(argv[2])
         elif mode == "report":
@@ -505,6 +574,8 @@ USAGE = """usage:
   cam-trim run -- some-command       run, trim, keep the exit code
   cam-trim report [DAYS]             how much was saved
   cam-trim pre | post                Claude Code hooks (see README)
+  cam-trim copilot-post              GitHub Copilot CLI hook
+  cam-trim cursor-post               Cursor hook (MCP results)
 """
 
 

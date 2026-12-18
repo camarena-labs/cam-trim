@@ -10,8 +10,8 @@ end, and every error or warning line in between, with its line number) and saves
 full text to a local file whose path it prints, so nothing is lost.
 
 It works with any agent that runs shell commands (Claude Code, Codex, Gemini CLI,
-Cursor, Aider, your own scripts) and in plain terminals and CI logs. For Claude Code
-there is also an automatic hook.
+Cursor, Aider, your own scripts) and in plain terminals and CI logs. Claude Code,
+GitHub Copilot CLI and Cursor (MCP results) also get automatic hooks.
 
 - One Python file, standard library only. No proxy, no network, no account.
 - Small output passes through byte for byte.
@@ -84,6 +84,52 @@ Huge MCP results (over 40,000 characters) are cut to their first 16,000 and last
 Known limit: Claude Code's auto mode reviews a command before hooks run, so in auto
 mode (or an unknown mode) the Bash hook stays off. `cam-trim run` and MCP trimming
 still work there.
+
+### GitHub Copilot CLI: automatic hook
+
+Copilot CLI lets a hook replace a tool's result after it runs, so cam-trim trims long
+`bash`/`powershell` results there without touching the command. Save as
+`~/.copilot/hooks/cam-trim.json` (or `.github/hooks/cam-trim.json` in a repo):
+
+```json
+{
+  "version": 1,
+  "hooks": {
+    "postToolUse": [
+      { "type": "command",
+        "bash": "python3 /path/to/trim.py copilot-post",
+        "powershell": "python C:\\path\\to\\trim.py copilot-post",
+        "timeoutSec": 10 }
+    ]
+  }
+}
+```
+
+Other Copilot tools (file views, edits) are never trimmed. To trim more tools, set
+`CAM_TRIM_COPILOT_TOOLS` to a regular expression of their names.
+
+### Cursor: MCP results
+
+Cursor hooks can replace MCP tool results but not shell output, so cam-trim trims huge
+MCP results there. For shell commands, add the instructions line above to your rules.
+Save as `~/.cursor/hooks.json` (or `.cursor/hooks.json` in a project):
+
+```json
+{
+  "version": 1,
+  "hooks": {
+    "postToolUse": [
+      { "command": "python3 /path/to/trim.py cursor-post", "matcher": "MCP:.*" }
+    ]
+  }
+}
+```
+
+### Codex CLI and Gemini CLI
+
+Their hooks can only rewrite a command by approving it too, or can only replace a
+result by marking it blocked, so cam-trim doesn't hook in there. Use the instructions
+line and `cam-trim run --`.
 
 ## What gets trimmed
 
