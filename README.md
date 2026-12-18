@@ -86,4 +86,4 @@ The shell tests need Git Bash on Windows or bash elsewhere.
 
 ## Licence
 
-MIT. Built with help from Claude (an AI model) and checked by people.
+MIT. See LICENSE.
